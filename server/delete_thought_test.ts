@@ -2,7 +2,7 @@
 Deno.env.set('SUPABASE_URL', 'https://test.invalid');
 Deno.env.set('SUPABASE_SERVICE_ROLE_KEY', 'test-only');
 Deno.env.set('MCP_ACCESS_KEY', 'test-only');
-const { app, clientIdentityFromHeaders } = await import('./index.ts');
+const { app, clientIdentityFromHeaders, DELETE_DAILY_LIMIT } = await import('./index.ts');
 
 const ACCESS_KEY = 'test-only';
 const THOUGHT_ID = '11111111-2222-4333-8444-555555555555';
@@ -41,7 +41,7 @@ async function rpc(method: string, id: number, params?: unknown, opts: RpcOption
 type Call = { method: string; path: string; body: unknown };
 
 /** Stub the database: one existing thought; audit insert fails when auditFails is set. */
-async function withFakeDatabase(opts: { auditFails?: boolean }, fn: () => Promise<void>): Promise<Call[]> {
+async function withFakeDatabase(opts: { auditFails?: boolean; recentDeletes?: number; countFails?: boolean }, fn: () => Promise<void>): Promise<Call[]> {
   const calls: Call[] = [];
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
@@ -54,6 +54,12 @@ async function withFakeDatabase(opts: { auditFails?: boolean }, fn: () => Promis
     calls.push({ method, path: url.pathname, body: rawBody ? JSON.parse(rawBody) : null });
     const reply = (row: unknown) => Response.json(wantsObject ? row : [row]);
 
+    if (url.pathname === '/rest/v1/thought_audit' && (method === 'HEAD' || method === 'GET')) {
+      if (opts.countFails) return Response.json({ message: 'count unavailable' }, { status: 500 });
+      const n = opts.recentDeletes ?? 0;
+      calls[calls.length - 1].body = Object.fromEntries(url.searchParams);
+      return new Response(method === 'HEAD' ? null : '[]', { status: 200, headers: { 'content-range': `*/${n}` } });
+    }
     if (url.pathname === '/rest/v1/thoughts' && method === 'GET') {
       return reply({ id: THOUGHT_ID, content: 'stale record', metadata: { type: 'observation' }, created_at: '2026-12-01T00:00:00Z' });
     }
@@ -107,11 +113,12 @@ Deno.test('HTTP delete writes the audit row first with client identity and no ac
     assertEquals(JSON.parse(result.content[0].text).audit_id, 'audit-1', 'audit id in result');
   });
   assertEquals(calls.map(c => `${c.method} ${c.path}`), [
+    'HEAD /rest/v1/thought_audit',
     'GET /rest/v1/thoughts',
     'POST /rest/v1/thought_audit',
     'DELETE /rest/v1/thoughts',
   ], 'audit must be written before the delete');
-  const audit = calls[1].body as Record<string, any>;
+  const audit = calls[2].body as Record<string, any>;
   assertEquals(audit.action, 'delete', 'audit action');
   assertEquals(audit.source, 'mcp', 'audit source');
   assertEquals(audit.diff.previous_content, 'stale record', 'audit keeps content');
@@ -131,7 +138,7 @@ Deno.test('missing client headers are recorded as null', async () => {
   const calls = await withFakeDatabase({}, async () => {
     await rpc('tools/call', 4, { name: 'delete_thought', arguments: { id: THOUGHT_ID } }, { headers: { 'user-agent': '' } });
   });
-  const audit = calls[1].body as Record<string, any>;
+  const audit = calls[2].body as Record<string, any>;
   assertEquals(audit.actor_context.client_header, null, 'client_header');
   assertEquals(audit.actor_context.transport, 'http', 'transport');
 });
@@ -153,4 +160,37 @@ Deno.test('clientIdentityFromHeaders clips long values and ignores the key heade
   assertEquals(identity.user_agent?.length, 200, 'user_agent clipped to 200');
   assertEquals(identity.client_header, null, 'no client header');
   assert(!JSON.stringify(identity).includes('secret-should-not-appear'), 'key leaked into identity');
+});
+
+Deno.test('backstop: under the 24h limit the delete proceeds and the count query is scoped', async () => {
+  const calls = await withFakeDatabase({ recentDeletes: DELETE_DAILY_LIMIT - 1 }, async () => {
+    const result = await rpc('tools/call', 6, { name: 'delete_thought', arguments: { id: THOUGHT_ID } });
+    assert(!result.isError, `delete should proceed at ${DELETE_DAILY_LIMIT - 1} recent deletes`);
+  });
+  assertEquals(DELETE_DAILY_LIMIT, 12, 'limit is 12');
+  const q = calls[0].body as Record<string, string>;
+  assertEquals(q.action, 'eq.delete', 'counts only deletes');
+  assert(q.created_at?.startsWith('gte.'), 'counts only a recent window');
+  const since = Date.parse(q.created_at.slice(4));
+  assert(Math.abs(Date.now() - 24 * 3600 * 1000 - since) < 60_000, 'window is 24 hours');
+  assert(calls.some(c => c.method === 'DELETE'), 'delete must be sent');
+});
+
+Deno.test('backstop: at the 24h limit nothing is read, audited or deleted', async () => {
+  const calls = await withFakeDatabase({ recentDeletes: DELETE_DAILY_LIMIT }, async () => {
+    const result = await rpc('tools/call', 7, { name: 'delete_thought', arguments: { id: THOUGHT_ID } });
+    assert(result.isError, 'must refuse');
+    const text = result.content[0].text;
+    assert(text.includes('nothing deleted') && text.includes('12 deletes in the last 24 hours'), text);
+    assert(text.includes('List the remaining records'), 'must tell the client to list remaining records');
+  });
+  assertEquals(calls.map(c => `${c.method} ${c.path}`), ['HEAD /rest/v1/thought_audit'], 'only the count query may run');
+});
+
+Deno.test('backstop: if the count cannot be read the delete fails closed', async () => {
+  const calls = await withFakeDatabase({ countFails: true }, async () => {
+    const result = await rpc('tools/call', 8, { name: 'delete_thought', arguments: { id: THOUGHT_ID } });
+    assert(result.isError && result.content[0].text.includes('nothing deleted'), 'must refuse');
+  });
+  assert(!calls.some(c => c.method === 'DELETE' || c.method === 'POST'), 'no audit write or delete');
 });

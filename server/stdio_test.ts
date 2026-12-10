@@ -55,6 +55,8 @@ Deno.test('stdio delete records transport stdio and the MCP clientInfo in actor_
     calls.push({ method: request.method, path: url.pathname, body: text ? JSON.parse(text) : null });
     const wantsObject = (request.headers.get('accept') ?? '').includes('vnd.pgrst.object');
     const reply = (row: unknown) => Response.json(wantsObject ? row : [row]);
+    if (url.pathname === '/rest/v1/thought_audit' && request.method === 'HEAD')
+      return new Response(null, { status: 200, headers: { 'content-range': '*/0' } });
     if (url.pathname === '/rest/v1/thoughts' && request.method === 'GET')
       return reply({ id, content: 'stale', metadata: {}, created_at: '2026-12-01T00:00:00Z' });
     if (url.pathname === '/rest/v1/thought_audit' && request.method === 'POST') return reply({ id: 'audit-1' });
@@ -79,8 +81,8 @@ Deno.test('stdio delete records transport stdio and the MCP clientInfo in actor_
     const result = await client.callTool({ name: 'delete_thought', arguments: { id } });
     if (result.isError) throw new Error(`stdio delete failed: ${JSON.stringify(result.content)}`);
     const order = calls.map(c => `${c.method} ${c.path}`).join(',');
-    if (order !== 'GET /rest/v1/thoughts,POST /rest/v1/thought_audit,DELETE /rest/v1/thoughts') throw new Error(`call order: ${order}`);
-    const actor = (calls[1].body as { actor_context: unknown }).actor_context;
+    if (order !== 'HEAD /rest/v1/thought_audit,GET /rest/v1/thoughts,POST /rest/v1/thought_audit,DELETE /rest/v1/thoughts') throw new Error(`call order: ${order}`);
+    const actor = (calls[2].body as { actor_context: unknown }).actor_context;
     const expected = { tool: 'delete_thought', transport: 'stdio', user_agent: null, client_header: null, mcp_client: { name: 'stdio-delete-test', version: '2.0.0' } };
     if (JSON.stringify(actor) !== JSON.stringify(expected)) throw new Error(`actor_context: ${JSON.stringify(actor)}`);
     if (JSON.stringify(calls).includes('test-only')) throw new Error('access key reached the database');

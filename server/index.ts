@@ -134,6 +134,14 @@ export function clientIdentityFromHeaders(headers: Headers): ClientIdentity {
   };
 }
 
+/**
+ * Server-side backstop for the client-side delete limits: refuse a delete
+ * when thought_audit already holds this many deletes in the last 24 hours,
+ * so at most DELETE_DAILY_LIMIT deletes succeed in any rolling 24h window.
+ */
+export const DELETE_DAILY_LIMIT = 12;
+const DELETE_WINDOW_MS = 24 * 60 * 60 * 1000;
+
 const STDIO_IDENTITY: ClientIdentity = { transport: "stdio", user_agent: null, client_header: null };
 
 function createServer(client: ClientIdentity = STDIO_IDENTITY) {
@@ -567,6 +575,33 @@ server.registerTool(
   },
   async ({ id }: { id: string }) => {
     try {
+      // Backstop: count recent deletes first; fail closed if the count is unavailable.
+      const since = new Date(Date.now() - DELETE_WINDOW_MS).toISOString();
+      const { count: recentDeletes, error: countError } = await supabase
+        .from("thought_audit")
+        .select("id", { count: "exact", head: true })
+        .eq("action", "delete")
+        .gte("created_at", since);
+
+      if (countError || typeof recentDeletes !== "number") {
+        return {
+          content: [{
+            type: "text" as const,
+            text: `delete_thought refused, nothing deleted: could not check the 24-hour delete limit (${countError?.message ?? "no count returned"}).`,
+          }],
+          isError: true,
+        };
+      }
+      if (recentDeletes >= DELETE_DAILY_LIMIT) {
+        return {
+          content: [{
+            type: "text" as const,
+            text: `delete_thought refused, nothing deleted: thought_audit already shows ${recentDeletes} deletes in the last 24 hours (server limit ${DELETE_DAILY_LIMIT}). Stop deleting. List the remaining records (id and one line on why each should go) for the owner to review instead.`,
+          }],
+          isError: true,
+        };
+      }
+
       const { data: existing, error: fetchError } = await supabase
         .from("thoughts")
         .select("id, content, metadata, created_at")
