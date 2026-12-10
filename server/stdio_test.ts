@@ -81,7 +81,7 @@ Deno.test('stdio delete records transport stdio and the MCP clientInfo in actor_
     const result = await client.callTool({ name: 'delete_thought', arguments: { id } });
     if (result.isError) throw new Error(`stdio delete failed: ${JSON.stringify(result.content)}`);
     const order = calls.map(c => `${c.method} ${c.path}`).join(',');
-    if (order !== 'HEAD /rest/v1/thought_audit,GET /rest/v1/thoughts,POST /rest/v1/thought_audit,DELETE /rest/v1/thoughts') throw new Error(`call order: ${order}`);
+    if (order !== 'GET /rest/v1/thoughts,HEAD /rest/v1/thought_audit,POST /rest/v1/thought_audit,DELETE /rest/v1/thoughts') throw new Error(`call order: ${order}`);
     const actor = (calls[2].body as { actor_context: unknown }).actor_context;
     const expected = { tool: 'delete_thought', transport: 'stdio', user_agent: null, client_header: null, mcp_client: { name: 'stdio-delete-test', version: '2.0.0' } };
     if (JSON.stringify(actor) !== JSON.stringify(expected)) throw new Error(`actor_context: ${JSON.stringify(actor)}`);

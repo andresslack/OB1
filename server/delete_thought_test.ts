@@ -113,8 +113,8 @@ Deno.test('HTTP delete writes the audit row first with client identity and no ac
     assertEquals(JSON.parse(result.content[0].text).audit_id, 'audit-1', 'audit id in result');
   });
   assertEquals(calls.map(c => `${c.method} ${c.path}`), [
-    'HEAD /rest/v1/thought_audit',
     'GET /rest/v1/thoughts',
+    'HEAD /rest/v1/thought_audit',
     'POST /rest/v1/thought_audit',
     'DELETE /rest/v1/thoughts',
   ], 'audit must be written before the delete');
@@ -168,7 +168,7 @@ Deno.test('backstop: under the 24h limit the delete proceeds and the count query
     assert(!result.isError, `delete should proceed at ${DELETE_DAILY_LIMIT - 1} recent deletes`);
   });
   assertEquals(DELETE_DAILY_LIMIT, 12, 'limit is 12');
-  const q = calls[0].body as Record<string, string>;
+  const q = calls[1].body as Record<string, string>;
   assertEquals(q.action, 'eq.delete', 'counts only deletes');
   assert(q.created_at?.startsWith('gte.'), 'counts only a recent window');
   const since = Date.parse(q.created_at.slice(4));
@@ -176,7 +176,7 @@ Deno.test('backstop: under the 24h limit the delete proceeds and the count query
   assert(calls.some(c => c.method === 'DELETE'), 'delete must be sent');
 });
 
-Deno.test('backstop: at the 24h limit nothing is read, audited or deleted', async () => {
+Deno.test('backstop: at the 24h limit nothing is audited or deleted', async () => {
   const calls = await withFakeDatabase({ recentDeletes: DELETE_DAILY_LIMIT }, async () => {
     const result = await rpc('tools/call', 7, { name: 'delete_thought', arguments: { id: THOUGHT_ID } });
     assert(result.isError, 'must refuse');
@@ -184,7 +184,7 @@ Deno.test('backstop: at the 24h limit nothing is read, audited or deleted', asyn
     assert(text.includes('nothing deleted') && text.includes('12 deletes in the last 24 hours'), text);
     assert(text.includes('List the remaining records'), 'must tell the client to list remaining records');
   });
-  assertEquals(calls.map(c => `${c.method} ${c.path}`), ['HEAD /rest/v1/thought_audit'], 'only the count query may run');
+  assertEquals(calls.map(c => `${c.method} ${c.path}`), ['GET /rest/v1/thoughts', 'HEAD /rest/v1/thought_audit'], 'no audit write or delete after the refusal');
 });
 
 Deno.test('backstop: if the count cannot be read the delete fails closed', async () => {

@@ -138,8 +138,14 @@ export function clientIdentityFromHeaders(headers: Headers): ClientIdentity {
  * Server-side backstop for the client-side delete limits: refuse a delete
  * when thought_audit already holds this many deletes in the last 24 hours,
  * so at most DELETE_DAILY_LIMIT deletes succeed in any rolling 24h window.
+ * Default 12; override with the OB1_DELETE_DAILY_LIMIT env var (positive integer).
  */
-export const DELETE_DAILY_LIMIT = 12;
+export const DELETE_DAILY_LIMIT = parseDeleteLimit(Deno.env.get("OB1_DELETE_DAILY_LIMIT"));
+
+function parseDeleteLimit(raw: string | undefined): number {
+  const n = Number(raw);
+  return raw && Number.isInteger(n) && n > 0 ? n : 12;
+}
 const DELETE_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 const STDIO_IDENTITY: ClientIdentity = { transport: "stdio", user_agent: null, client_header: null };
@@ -575,7 +581,26 @@ server.registerTool(
   },
   async ({ id }: { id: string }) => {
     try {
-      // Backstop: count recent deletes first; fail closed if the count is unavailable.
+      const { data: existing, error: fetchError } = await supabase
+        .from("thoughts")
+        .select("id, content, metadata, created_at")
+        .eq("id", id)
+        .maybeSingle();
+
+      if (fetchError) {
+        return {
+          content: [{ type: "text" as const, text: `delete_thought error: ${fetchError.message}` }],
+          isError: true,
+        };
+      }
+      if (!existing) {
+        return {
+          content: [{ type: "text" as const, text: `Thought not found: ${id}` }],
+          isError: true,
+        };
+      }
+
+      // Backstop: count recent deletes before the audit write; fail closed if the count is unavailable.
       const since = new Date(Date.now() - DELETE_WINDOW_MS).toISOString();
       const { count: recentDeletes, error: countError } = await supabase
         .from("thought_audit")
@@ -598,25 +623,6 @@ server.registerTool(
             type: "text" as const,
             text: `delete_thought refused, nothing deleted: thought_audit already shows ${recentDeletes} deletes in the last 24 hours (server limit ${DELETE_DAILY_LIMIT}). Stop deleting. List the remaining records (id and one line on why each should go) for the owner to review instead.`,
           }],
-          isError: true,
-        };
-      }
-
-      const { data: existing, error: fetchError } = await supabase
-        .from("thoughts")
-        .select("id, content, metadata, created_at")
-        .eq("id", id)
-        .maybeSingle();
-
-      if (fetchError) {
-        return {
-          content: [{ type: "text" as const, text: `delete_thought error: ${fetchError.message}` }],
-          isError: true,
-        };
-      }
-      if (!existing) {
-        return {
-          content: [{ type: "text" as const, text: `Thought not found: ${id}` }],
           isError: true,
         };
       }
